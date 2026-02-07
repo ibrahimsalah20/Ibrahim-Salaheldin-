@@ -1,0 +1,308 @@
+//ECGenius - BlackPill based ECG Monitor
+
+#include "stm32f4xx_hal.h"
+#include "ssd1306.h"
+#include <stdio.h>
+#include <string.h>
+
+
+I2C_HandleTypeDef hi2c1;  //global variables
+ADC_HandleTypeDef hadc1;
+
+uint16_t ecg_buffer[128];  // ECG waveform buffer for display
+uint8_t buffer_index = 0;
+uint8_t leads_off = 0;
+uint16_t heart_rate = 0;
+
+
+void SystemClock_Config(void);  //function declarations
+void GPIO_Init(void);
+void I2C1_Init(void);
+void ADC1_Init(void);
+void Error_Handler(void);
+void Process_ECG(void);
+void Display_ECG(void);
+uint16_t Calculate_HeartRate(void);
+
+int main(void) {      //main functions
+    HAL_Init();
+    SystemClock_Config();
+    GPIO_Init();
+    I2C1_Init();
+    ADC1_Init(); 
+    
+    HAL_Delay(100);  //display initialize
+    SSD1306_Init();
+    
+
+    SSD1306_Fill(0);             // Show splash screen
+    SSD1306_WriteString("ECGENIUS", 20, 10);
+    SSD1306_WriteString("LOADING...", 25, 40);
+    SSD1306_UpdateScreen();
+    HAL_Delay(10000);
+    
+    HAL_ADC_Start(&hadc1);      // start ADC
+    
+    while(1) {
+        Process_ECG();
+        Display_ECG();
+        HAL_Delay(10);  // setting the sampling rate
+    }
+}
+
+void SystemClock_Config(void) {           //system clock configuration
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+    __HAL_RCC_PWR_CLK_ENABLE();
+    __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
+
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;          // xonfigure HSI oscillator (16 MHz internal)
+    RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+    RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+    RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+    RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+    RCC_OscInitStruct.PLL.PLLM = 8;                       // 16MHz / 8 = 2MHz
+    RCC_OscInitStruct.PLL.PLLN = 100;                    // 2MHz * 100 = 200MHz
+    RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;              // 200MHz / 2 = 100MHz
+    RCC_OscInitStruct.PLL.PLLQ = 4;
+    
+    if(HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) {
+        Error_Handler();
+    }
+
+    RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK |         // xonfigure system clock to 100 MHz
+                                  RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+    RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;                    // 100 MHz
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;                     // 50 MHz
+    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;                    // 100 MHz
+
+    if(HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_3) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+void GPIO_Init(void) {                       //GPIO initialize
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    
+    GPIO_InitStruct.Pin = GPIO_PIN_0;               // configure PA0 as analog input for ADC
+    GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+    
+    GPIO_InitStruct.Pin = GPIO_PIN_0 | GPIO_PIN_1;       // configure PB0 and PB1 as inputs for lead-off detection
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Pull = GPIO_PULLDOWN;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+    
+    GPIO_InitStruct.Pin = GPIO_PIN_13;                // configure PC13 as output for led
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+}
+
+
+void I2C1_Init(void) {                     // initialize I2C1
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    
+    __HAL_RCC_I2C1_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    
+    GPIO_InitStruct.Pin = GPIO_PIN_6 | GPIO_PIN_7;      // PB6 -> I2C1_SCL
+    GPIO_InitStruct.
+ Joe, [Jan 13, 2026 at 3:53 PM]
+Mode = GPIO_MODE_AF_OD;           // PB7 -> I2C1_SDA
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    GPIO_InitStruct.Alternate = GPIO_AF4_I2C1;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+    
+    hi2c1.Instance = I2C1;
+    hi2c1.Init.ClockSpeed = 400000;             // 400 kHz so response is fast
+    hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
+    hi2c1.Init.OwnAddress1 = 0;
+    hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+    hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+    hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+    hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+    
+    if(HAL_I2C_Init(&hi2c1) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+void ADC1_Init(void) {             //initialize ADC1
+    ADC_ChannelConfTypeDef sConfig = {0};
+    
+    __HAL_RCC_ADC1_CLK_ENABLE();
+    
+    hadc1.Instance = ADC1;
+    hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+    hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+    hadc1.Init.ScanConvMode = DISABLE;
+    hadc1.Init.ContinuousConvMode = DISABLE;
+    hadc1.Init.DiscontinuousConvMode = DISABLE;
+    hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+    hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+    hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+    hadc1.Init.NbrOfConversion = 1;
+    hadc1.Init.DMAContinuousRequests = DISABLE;
+    hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+    
+    if(HAL_ADC_Init(&hadc1) != HAL_OK) {
+        Error_Handler();
+    }
+    
+    sConfig.Channel = ADC_CHANNEL_0;            // Configure ADC Channel 0 (PA0)
+    sConfig.Rank = 1;
+    sConfig.SamplingTime = ADC_SAMPLETIME_84CYCLES;
+    
+    if(HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+
+void Process_ECG(void) {                //signal processing function
+
+    uint8_t lo_plus = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_0);  // Check lead-off detection
+    uint8_t lo_minus = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_1);
+    
+    if(lo_plus || lo_minus) {
+        leads_off = 1;
+        return;
+    } else {
+        leads_off = 0;
+    }
+    
+    HAL_ADC_Start(&hadc1);                 // read ADC value
+    if(HAL_ADC_PollForConversion(&hadc1, 10) == HAL_OK) {
+        uint16_t adc_value = HAL_ADC_GetValue(&hadc1);
+        
+        static uint16_t adc_min = 2048;          //auto scale the signal to keep the waveform consistent
+        static uint16_t adc_max = 2048;
+        static uint32_t last_calibrate = 0;
+
+        // Recalibrate range every 5 seconds
+        if(HAL_GetTick() - last_calibrate > 5000) {           // recalibrate range every 5 seconds
+            adc_min = 4095;
+            adc_max = 0;
+            last_calibrate = HAL_GetTick();
+        }
+
+        if(adc_value < adc_min) adc_min = adc_value;              // Track min/max
+        if(adc_value > adc_max) adc_max = adc_value;
+
+        uint16_t range = adc_max - adc_min;              //use min max to keep the signal scaled withing range
+        if(range < 100) range = 100;                  // Prevent division by zero
+
+        int32_t scaled = 25 + (((int32_t)adc_value - adc_min) * 30) / range;; // calculates the pixels from the top 
+
+        if(scaled < 25) scaled = 25;           // clamps to blue area of the oled to loook nicer ;)
+        if(scaled > 46) scaled = 46;
+        
+        ecg_buffer[buffer_index] = (uint8_t)scaled;  // stores in buffer
+    
+        buffer_index++;        //loop buffer till the end and repeat
+        if(buffer_index >= 128) {
+            buffer_index = 0;
+        }
+    }
+    HAL_ADC_Stop(&hadc1);
+}
+
+void Display_ECG(void) {   //displaying the waveform and error msg
+    char str_buffer[32];
+    
+    SSD1306_Fill(0);
+    
+    if(leads_off) {
+   
+        SSD1306_WriteString("CHECK", 35, 20);        // Show error message
+        SSD1306_WriteString("ELECTRODES!", 15, 35);
+        SSD1306_UpdateScreen();
+        return;
+    }
+    
+    SSD1306_WriteString("ECG", 5, 0);       //draw title and bpm
+    sprintf(str_buffer, "BPM:%d", heart_rate);
+    SSD1306_WriteString(str_buffer, 50, 0);
+ Joe, [Jan 13, 2026 at 3:53 PM]
+for(uint8_t i = 0; i < 126; i++) {      // draw ECG waveform
+        uint8_t idx1 = (buffer_index + i) % 128;
+        uint8_t idx2 = (buffer_index + i + 1) % 128;
+        
+        uint8_t val1 = ecg_buffer[idx1];
+        uint8_t val2 = ecg_buffer[idx2];
+        
+        if(val1 > 46) val1 = 46;        // clamp to valid range
+        if(val2 > 46) val2 = 46;
+        
+        uint8_t y1 = 63 - val1;        // invert y akis due to oled coord system
+        uint8_t y2 = 63 - val2;
+        
+       if(y1 >= 15 && y1 <= 38 && y2 >= 15 && y2 <= 38) {        // draw line between each point
+            SSD1306_DrawLine(i, y1, i + 1, y2);
+        }
+    }
+    SSD1306_DrawLine(0, 32, 127, 32);       // draw ref line in the middle
+    SSD1306_UpdateScreen();
+    
+    static uint32_t last_hr_calc = 0;    // calculate heart rate every second
+    if(HAL_GetTick() - last_hr_calc > 1000) {
+        heart_rate = Calculate_HeartRate();
+        last_hr_calc = HAL_GetTick();
+    }
+}
+
+uint16_t Calculate_HeartRate(void) {      // calculate heart rate (not really accurate since it needs true peak values and accurate time scaling but we are limited by the small display)
+    uint16_t peak_count = 0;
+    uint8_t threshold = 40;  // Adjusted for 0-63 range (40 is roughly 2/3 up)
+    uint8_t in_peak = 0;
+    uint8_t min_peak_distance = 45; // Minimum samples between peaks (prevents double-counting)
+    uint8_t samples_since_peak = 0;
+    
+    for(uint8_t i = 0; i < 127; i++) {
+        samples_since_peak++;
+        
+        if(ecg_buffer[i] > threshold && !in_peak && samples_since_peak > min_peak_distance) {
+            peak_count++;
+            in_peak = 1;
+            samples_since_peak = 0;
+        } else if(ecg_buffer[i] < threshold) {
+            in_peak = 0;
+        }
+    }    
+  
+    uint16_t bpm = (peak_count * 60 * 75) / 128;    // bpm conversion 
+    
+    if(bpm < 40 || bpm > 160) {    // returns to previous bmp reading if the last one is nonsensical
+        return heart_rate; 
+    }
+    
+    return bpm;
+}
+
+void Error_Handler(void) {                   // error handler 
+    __disable_irq();
+    while(1) {
+        GPIOC->ODR ^= (1U << 13);              // toggle PC13 
+        for(volatile uint32_t i = 0; i < 2000000; i++);  // software delay (~200ms at 100MHz)
+    }
+}
+
+void HAL_MspInit(void) {    //initialize HAL MSP for HAl clocks
+    __HAL_RCC_SYSCFG_CLK_ENABLE();
+    __HAL_RCC_PWR_CLK_ENABLE();
+}
+
+void SysTick_Handler(void) {        // requied handler by HAL
+    HAL_IncTick();
+ }
